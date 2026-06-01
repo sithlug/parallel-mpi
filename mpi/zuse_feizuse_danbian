@@ -1,0 +1,427 @@
+#include <iostream>
+#include <mpi.h>
+#include <cmath>
+#include <arm_neon.h>
+#include <omp.h>
+
+using namespace std;
+
+const int MATRIX_SIZE = 512;
+float matrix[MATRIX_SIZE][MATRIX_SIZE];
+int THREAD_COUNT = 4;
+const int ITERATIONS = 10;
+
+// 性能统计变量
+double duration_blocking = 0;      // 阻塞通信
+double duration_nonblocking = 0;   // 非阻塞通信
+double duration_onesided = 0;      // 单边通信
+double duration_mpi_thread = 0;    // MPI多线程
+
+// 生成测试用例
+void reset_matrix()
+{
+    for (int i = 0; i < MATRIX_SIZE; i++)
+    {
+        for (int j = 0; j < i; j++)
+        {
+            matrix[i][j] = 0;
+        }
+        matrix[i][i] = 1.0;
+        for (int j = i + 1; j < MATRIX_SIZE; j++)
+        {
+            matrix[i][j] = rand() % 1000 / 1000.0;
+        }
+    }
+    for (int k = 0; k < MATRIX_SIZE; k++)
+    {
+        for (int i = k + 1; i < MATRIX_SIZE; i++)
+        {
+            for (int j = 0; j < MATRIX_SIZE; j++)
+            {
+                matrix[i][j] += matrix[k][j];
+            }
+        }
+    }
+}
+
+// ==================== 1. 阻塞通信（Blocking Communication）====================
+// 使用 MPI_Send 和 MPI_Recv，函数返回时通信已完成
+void gauss_blocking_communication()
+{
+    double start_time, end_time;
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    
+    start_time = MPI_Wtime();
+    
+    // 广播矩阵
+    if (rank == 0) {
+        for (int p = 1; p < size; p++) {
+            MPI_Send(&matrix[0][0], MATRIX_SIZE * MATRIX_SIZE, MPI_FLOAT, p, 0, MPI_COMM_WORLD);
+        }
+    } else {
+        MPI_Recv(&matrix[0][0], MATRIX_SIZE * MATRIX_SIZE, MPI_FLOAT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    }
+    
+    // 高斯消元 - 使用阻塞通信
+    for (int k = 0; k < MATRIX_SIZE; k++) {
+        // 阻塞广播主行
+        if (rank == 0) {
+            // 归一化
+            float pivot = matrix[k][k];
+            for (int j = k + 1; j < MATRIX_SIZE; j++) {
+                matrix[k][j] /= pivot;
+            }
+            matrix[k][k] = 1.0;
+            
+            // 阻塞发送给其他进程
+            for (int p = 1; p < size; p++) {
+                MPI_Send(&matrix[k][0], MATRIX_SIZE, MPI_FLOAT, p, 1, MPI_COMM_WORLD);
+            }
+        } else {
+            // 阻塞接收主行
+            MPI_Recv(&matrix[k][0], MATRIX_SIZE, MPI_FLOAT, 0, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        }
+        
+        // 本地消元
+        for (int i = k + 1 + rank; i < MATRIX_SIZE; i += size) {
+            float factor = matrix[i][k];
+            #pragma omp simd
+            for (int j = k + 1; j < MATRIX_SIZE; j++) {
+                matrix[i][j] -= factor * matrix[k][j];
+            }
+            matrix[i][k] = 0.0f;
+        }
+        
+        // 阻塞同步
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
+    
+    end_time = MPI_Wtime();
+    if (rank == 0) {
+        duration_blocking += (end_time - start_time) * 1000.0;
+    }
+}
+
+// ==================== 2. 非阻塞通信（Non-blocking Communication）====================
+// 使用 MPI_Isend 和 MPI_Irecv，允许计算与通信重叠
+void gauss_nonblocking_communication()
+{
+    double start_time, end_time;
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    
+    start_time = MPI_Wtime();
+    
+    // 非阻塞广播矩阵
+    MPI_Request send_req, recv_req;
+    MPI_Status status;
+    
+    if (rank == 0) {
+        for (int p = 1; p < size; p++) {
+            MPI_Isend(&matrix[0][0], MATRIX_SIZE * MATRIX_SIZE, MPI_FLOAT, p, 0, MPI_COMM_WORLD, &send_req);
+            MPI_Wait(&send_req, &status);  // 等待发送完成
+        }
+    } else {
+        MPI_Irecv(&matrix[0][0], MATRIX_SIZE * MATRIX_SIZE, MPI_FLOAT, 0, 0, MPI_COMM_WORLD, &recv_req);
+        MPI_Wait(&recv_req, &status);
+    }
+    
+    // 高斯消元 - 使用非阻塞通信
+    for (int k = 0; k < MATRIX_SIZE; k++) {
+        MPI_Request requests[16];  // 最多支持16个进程
+        int req_count = 0;
+        
+        // 非阻塞广播主行
+        if (rank == 0) {
+            float pivot = matrix[k][k];
+            for (int j = k + 1; j < MATRIX_SIZE; j++) {
+                matrix[k][j] /= pivot;
+            }
+            matrix[k][k] = 1.0;
+            
+            // 非阻塞发送给其他进程
+            for (int p = 1; p < size; p++) {
+                MPI_Isend(&matrix[k][0], MATRIX_SIZE, MPI_FLOAT, p, 1, MPI_COMM_WORLD, &requests[req_count++]);
+            }
+        } else {
+            // 非阻塞接收主行
+            MPI_Irecv(&matrix[k][0], MATRIX_SIZE, MPI_FLOAT, 0, 1, MPI_COMM_WORLD, &requests[req_count++]);
+        }
+        
+        // 在等待通信完成的同时，可以进行本地计算（如果需要）
+        // 这里等待所有通信完成
+        MPI_Waitall(req_count, requests, MPI_STATUSES_IGNORE);
+        
+        // 本地消元
+        for (int i = k + 1 + rank; i < MATRIX_SIZE; i += size) {
+            float factor = matrix[i][k];
+            #pragma omp simd
+            for (int j = k + 1; j < MATRIX_SIZE; j++) {
+                matrix[i][j] -= factor * matrix[k][j];
+            }
+            matrix[i][k] = 0.0f;
+        }
+        
+        // 使用非阻塞屏障
+        MPI_Ibarrier(MPI_COMM_WORLD, &requests[0]);
+        MPI_Wait(&requests[0], &status);
+    }
+    
+    end_time = MPI_Wtime();
+    if (rank == 0) {
+        duration_nonblocking += (end_time - start_time) * 1000.0;
+    }
+}
+
+// ==================== 3. 单边通信（One-sided Communication / RMA）====================
+// 使用 MPI_Win 窗口和 MPI_Put/MPI_Get，允许直接访问远程内存
+void gauss_onesided_communication()
+{
+    double start_time, end_time;
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    
+    start_time = MPI_Wtime();
+    
+    // 计算每个进程的行块
+    int rows_per_proc = MATRIX_SIZE / size;
+    int start_row = rank * rows_per_proc;
+    int end_row = (rank == size - 1) ? MATRIX_SIZE : (rank + 1) * rows_per_proc;
+    int local_rows = end_row - start_row;
+    
+    // 分配本地数据
+    float* local_data = new float[local_rows * MATRIX_SIZE];
+    float* pivot_row = new float[MATRIX_SIZE];
+    
+    // 创建RMA窗口
+    MPI_Win win;
+    MPI_Win_create(local_data, local_rows * MATRIX_SIZE * sizeof(float), sizeof(float), 
+                   MPI_INFO_NULL, MPI_COMM_WORLD, &win);
+    
+    // 数据分发
+    if (rank == 0) {
+        // 将数据分发到各个进程的窗口
+        for (int p = 1; p < size; p++) {
+            int p_start = p * rows_per_proc;
+            int p_rows = (p == size - 1) ? MATRIX_SIZE - p_start : rows_per_proc;
+            
+            MPI_Win_lock(MPI_LOCK_EXCLUSIVE, p, 0, win);
+            MPI_Put(&matrix[p_start][0], p_rows * MATRIX_SIZE, MPI_FLOAT,
+                    p, 0, p_rows * MATRIX_SIZE, MPI_FLOAT, win);
+            MPI_Win_unlock(p, win);
+        }
+        // 主进程自己的数据
+        for (int i = 0; i < local_rows; i++) {
+            for (int j = 0; j < MATRIX_SIZE; j++) {
+                local_data[i * MATRIX_SIZE + j] = matrix[start_row + i][j];
+            }
+        }
+    } else {
+        // 从进程等待数据
+        MPI_Win_lock(MPI_LOCK_EXCLUSIVE, rank, 0, win);
+        MPI_Win_unlock(rank, win);
+    }
+    
+    MPI_Barrier(MPI_COMM_WORLD);
+    
+    // 高斯消元 - 使用单边通信
+    for (int k = 0; k < MATRIX_SIZE; k++) {
+        int owner_proc = k / rows_per_proc;
+        
+        // 使用单边通信获取主行
+        if (rank == owner_proc) {
+            int local_k = k - start_row;
+            float pivot = local_data[local_k * MATRIX_SIZE + k];
+            
+            for (int j = k + 1; j < MATRIX_SIZE; j++) {
+                local_data[local_k * MATRIX_SIZE + j] /= pivot;
+            }
+            local_data[local_k * MATRIX_SIZE + k] = 1.0;
+            
+            // 复制主行
+            for (int j = 0; j < MATRIX_SIZE; j++) {
+                pivot_row[j] = local_data[local_k * MATRIX_SIZE + j];
+            }
+        }
+        
+        // 使用MPI_Get被动获取主行（单边读）
+        if (rank != owner_proc) {
+            int target_offset = (k - (owner_proc * rows_per_proc)) * MATRIX_SIZE;
+            MPI_Win_lock(MPI_LOCK_SHARED, owner_proc, 0, win);
+            MPI_Get(pivot_row, MATRIX_SIZE, MPI_FLOAT, 
+                    owner_proc, target_offset, MATRIX_SIZE, MPI_FLOAT, win);
+            MPI_Win_unlock(owner_proc, win);
+        }
+        
+        MPI_Barrier(MPI_COMM_WORLD);
+        
+        // 本地消元
+        for (int i = 0; i < local_rows; i++) {
+            int global_i = start_row + i;
+            if (global_i > k) {
+                float factor = local_data[i * MATRIX_SIZE + k];
+                #pragma omp simd
+                for (int j = k + 1; j < MATRIX_SIZE; j++) {
+                    local_data[i * MATRIX_SIZE + j] -= factor * pivot_row[j];
+                }
+                local_data[i * MATRIX_SIZE + k] = 0.0f;
+            }
+        }
+        
+        MPI_Win_fence(0, win);  // 同步
+    }
+    
+    // 收集结果
+    if (rank == 0) {
+        for (int p = 1; p < size; p++) {
+            int p_start = p * rows_per_proc;
+            int p_rows = (p == size - 1) ? MATRIX_SIZE - p_start : rows_per_proc;
+            
+            MPI_Win_lock(MPI_LOCK_EXCLUSIVE, p, 0, win);
+            MPI_Get(&matrix[p_start][0], p_rows * MATRIX_SIZE, MPI_FLOAT,
+                    p, 0, p_rows * MATRIX_SIZE, MPI_FLOAT, win);
+            MPI_Win_unlock(p, win);
+        }
+    }
+    
+    // 清理
+    MPI_Win_free(&win);
+    delete[] local_data;
+    delete[] pivot_row;
+    
+    end_time = MPI_Wtime();
+    if (rank == 0) {
+        duration_onesided += (end_time - start_time) * 1000.0;
+    }
+}
+
+// ==================== 4. MPI多线程支持（MPI Threading）====================
+// 使用 MPI_Init_thread 实现MPI+OpenMP混合编程
+void gauss_mpi_threading()
+{
+    double start_time, end_time;
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    
+    start_time = MPI_Wtime();
+    
+    // 广播矩阵
+    if (rank == 0) {
+        for (int p = 1; p < size; p++) {
+            MPI_Send(&matrix[0][0], MATRIX_SIZE * MATRIX_SIZE, MPI_FLOAT, p, 0, MPI_COMM_WORLD);
+        }
+    } else {
+        MPI_Recv(&matrix[0][0], MATRIX_SIZE * MATRIX_SIZE, MPI_FLOAT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    }
+    
+    // 高斯消元 - 使用MPI多线程支持（进程内OpenMP并行）
+    for (int k = 0; k < MATRIX_SIZE; k++) {
+        // 主进程负责广播
+        if (rank == 0) {
+            float pivot = matrix[k][k];
+            
+            // 使用OpenMP并行归一化
+            #pragma omp parallel for simd num_threads(THREAD_COUNT)
+            for (int j = k + 1; j < MATRIX_SIZE; j++) {
+                matrix[k][j] /= pivot;
+            }
+            matrix[k][k] = 1.0;
+            
+            // 发送主行
+            for (int p = 1; p < size; p++) {
+                MPI_Send(&matrix[k][0], MATRIX_SIZE, MPI_FLOAT, p, 1, MPI_COMM_WORLD);
+            }
+        } else {
+            MPI_Recv(&matrix[k][0], MATRIX_SIZE, MPI_FLOAT, 0, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        }
+        
+        // 使用MPI + OpenMP混合并行消元
+        // 每个MPI进程内的OpenMP线程并行处理分配的行
+        int start_i = k + 1 + rank;
+        
+        #pragma omp parallel for num_threads(THREAD_COUNT) schedule(dynamic)
+        for (int i = start_i; i < MATRIX_SIZE; i += size) {
+            float factor = matrix[i][k];
+            #pragma omp simd
+            for (int j = k + 1; j < MATRIX_SIZE; j++) {
+                matrix[i][j] -= factor * matrix[k][j];
+            }
+            matrix[i][k] = 0.0f;
+        }
+        
+        // 使用MPI_Barrier进行同步（线程安全的MPI调用需要MPI_THREAD_MULTIPLE级别）
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
+    
+    end_time = MPI_Wtime();
+    if (rank == 0) {
+        duration_mpi_thread += (end_time - start_time) * 1000.0;
+    }
+}
+
+// ==================== 辅助函数：打印结果 ====================
+void print_results(int rank)
+{
+    if (rank != 0) return;
+    
+    cout << "Matrix Size: " << MATRIX_SIZE << " x " << MATRIX_SIZE << endl;
+    cout << "Threads: " << THREAD_COUNT<< endl;
+    cout << "================================================================================" << endl;
+    cout << "Strategy                    | Time (ms)    | Speedup vs Blocking" << endl;
+    cout << "================================================================================" << endl;
+    cout << "Blocking Communication      | " << duration_blocking / ITERATIONS << " ms     | 1.00x" << endl;
+    cout << "Non-blocking Communication  | " << duration_nonblocking / ITERATIONS << " ms     | " 
+         << duration_blocking / duration_nonblocking << "x" << endl;
+    cout << "One-sided Communication     | " << duration_onesided / ITERATIONS << " ms     | " 
+         << duration_blocking / duration_onesided << "x" << endl;
+    cout << "MPI+OpenMP                  | " << duration_mpi_thread / ITERATIONS << " ms     | " 
+         << duration_blocking / duration_mpi_thread << "x" << endl;
+    
+}
+
+int main(int argc, char* argv[])
+{
+    // 初始化MPI with thread support
+    int provided;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
+    
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    
+    
+    // 测试阻塞通信
+    for (int i = 0; i < ITERATIONS; i++) {
+        reset_matrix();
+        gauss_blocking_communication();
+    }
+    print_results(rank);
+    
+    // 测试非阻塞通信
+    for (int i = 0; i < ITERATIONS; i++) {
+        reset_matrix();
+        gauss_nonblocking_communication();
+    }
+    print_results(rank);
+    
+    // 测试单边通信
+    for (int i = 0; i < ITERATIONS; i++) {
+        reset_matrix();
+        gauss_onesided_communication();
+    }
+    print_results(rank);
+    
+    // 测试MPI多线程
+    for (int i = 0; i < ITERATIONS; i++) {
+        reset_matrix();
+        gauss_mpi_threading();
+    }
+    print_results(rank);
+    
+    MPI_Finalize();
+    return 0;
+}

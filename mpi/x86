@@ -1,0 +1,500 @@
+// gauss_x86_mpi_simd_omp.cpp
+// 适用于Visual Studio 2022 + Intel MPI / MS-MPI
+// x86平台高斯消去并行化实现
+
+#include <iostream>
+#include <mpi.h>
+#include <vector>
+#include <chrono>
+#include <immintrin.h>  // x86 SIMD (AVX2/AVX-512)
+#include <omp.h>
+#include <iomanip>
+#include <fstream>
+
+using namespace std;
+using namespace chrono;
+
+// 配置参数
+const int MATRIX_SIZE = 2048;
+const int ITERATIONS = 10;
+int THREAD_COUNT = 8;
+
+// 性能统计变量
+double duration_mpi = 0;
+double duration_mpi_simd = 0;
+double duration_mpi_omp = 0;
+double duration_mpi_simd_omp = 0;
+
+// ==================== 矩阵生成函数 ====================
+void reset_matrix(vector<vector<float>>& matrix)
+{
+    int n = matrix.size();
+    for (int i = 0; i < n; i++)
+    {
+        for (int j = 0; j < i; j++)
+        {
+            matrix[i][j] = 0.0f;
+        }
+        matrix[i][i] = 1.0f;
+        for (int j = i + 1; j < n; j++)
+        {
+            matrix[i][j] = (float)(rand() % 1000) / 1000.0f;
+        }
+    }
+
+    // 生成正定矩阵
+    for (int k = 0; k < n; k++)
+    {
+        for (int i = k + 1; i < n; i++)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                matrix[i][j] += matrix[k][j];
+            }
+        }
+    }
+}
+
+// 验证结果正确性
+bool verify_result(vector<vector<float>>& matrix)
+{
+    // 简单验证：检查是否为单位下三角形式
+    int n = matrix.size();
+    for (int i = 0; i < n; i++)
+    {
+        if (fabs(matrix[i][i] - 1.0f) > 1e-3)
+            return false;
+        for (int j = i + 1; j < n; j++)
+        {
+            if (fabs(matrix[i][j]) > 1e-3)
+                return false;
+        }
+    }
+    return true;
+}
+
+// ==================== 1. 纯MPI实现 ====================
+void gauss_mpi_only(vector<vector<float>>& matrix)
+{
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    int n = matrix.size();
+
+    // 广播矩阵给所有进程
+    if (rank == 0)
+    {
+        for (int p = 1; p < size; p++)
+        {
+            MPI_Send(&matrix[0][0], n * n, MPI_FLOAT, p, 0, MPI_COMM_WORLD);
+        }
+    }
+    else
+    {
+        MPI_Recv(&matrix[0][0], n * n, MPI_FLOAT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    }
+
+    // 高斯消元
+    for (int k = 0; k < n; k++)
+    {
+        // 归一化主行
+        if (rank == 0)
+        {
+            float pivot = matrix[k][k];
+            for (int j = k + 1; j < n; j++)
+            {
+                matrix[k][j] /= pivot;
+            }
+            matrix[k][k] = 1.0f;
+
+            // 广播主行
+            for (int p = 1; p < size; p++)
+            {
+                MPI_Send(&matrix[k][0], n, MPI_FLOAT, p, 1, MPI_COMM_WORLD);
+            }
+        }
+        else
+        {
+            MPI_Recv(&matrix[k][0], n, MPI_FLOAT, 0, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        }
+
+        // 循环划分：每个进程处理特定的行
+        for (int i = k + 1 + rank; i < n; i += size)
+        {
+            float factor = matrix[i][k];
+            for (int j = k + 1; j < n; j++)
+            {
+                matrix[i][j] -= factor * matrix[k][j];
+            }
+            matrix[i][k] = 0.0f;
+        }
+
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
+}
+
+// ==================== 2. MPI + x86 SIMD (AVX2) ====================
+void gauss_mpi_simd(vector<vector<float>>& matrix)
+{
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    int n = matrix.size();
+
+    // 广播矩阵
+    if (rank == 0)
+    {
+        for (int p = 1; p < size; p++)
+        {
+            MPI_Send(&matrix[0][0], n * n, MPI_FLOAT, p, 0, MPI_COMM_WORLD);
+        }
+    }
+    else
+    {
+        MPI_Recv(&matrix[0][0], n * n, MPI_FLOAT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    }
+
+    for (int k = 0; k < n; k++)
+    {
+        if (rank == 0)
+        {
+            float pivot = matrix[k][k];
+
+            // AVX2向量化归一化
+            __m256 vpivot = _mm256_set1_ps(pivot);
+            int j = k + 1;
+            for (; j + 8 <= n; j += 8)
+            {
+                __m256 vrow = _mm256_loadu_ps(&matrix[k][j]);
+                vrow = _mm256_div_ps(vrow, vpivot);
+                _mm256_storeu_ps(&matrix[k][j], vrow);
+            }
+            for (; j < n; j++)
+            {
+                matrix[k][j] /= pivot;
+            }
+            matrix[k][k] = 1.0f;
+
+            // 广播主行
+            for (int p = 1; p < size; p++)
+            {
+                MPI_Send(&matrix[k][0], n, MPI_FLOAT, p, 1, MPI_COMM_WORLD);
+            }
+        }
+        else
+        {
+            MPI_Recv(&matrix[k][0], n, MPI_FLOAT, 0, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        }
+
+        // 使用AVX2进行向量化消元
+        for (int i = k + 1 + rank; i < n; i += size)
+        {
+            float factor = matrix[i][k];
+            __m256 vfactor = _mm256_set1_ps(factor);
+
+            int j = k + 1;
+            for (; j + 8 <= n; j += 8)
+            {
+                __m256 vrow_i = _mm256_loadu_ps(&matrix[i][j]);
+                __m256 vrow_k = _mm256_loadu_ps(&matrix[k][j]);
+                __m256 vproduct = _mm256_mul_ps(vrow_k, vfactor);
+                vrow_i = _mm256_sub_ps(vrow_i, vproduct);
+                _mm256_storeu_ps(&matrix[i][j], vrow_i);
+            }
+            for (; j < n; j++)
+            {
+                matrix[i][j] -= factor * matrix[k][j];
+            }
+            matrix[i][k] = 0.0f;
+        }
+
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
+}
+
+// ==================== 3. MPI + OpenMP ====================
+void gauss_mpi_omp(vector<vector<float>>& matrix)
+{
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    int n = matrix.size();
+
+    // 广播矩阵
+    if (rank == 0)
+    {
+        for (int p = 1; p < size; p++)
+        {
+            MPI_Send(&matrix[0][0], n * n, MPI_FLOAT, p, 0, MPI_COMM_WORLD);
+        }
+    }
+    else
+    {
+        MPI_Recv(&matrix[0][0], n * n, MPI_FLOAT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    }
+
+    for (int k = 0; k < n; k++)
+    {
+        if (rank == 0)
+        {
+            float pivot = matrix[k][k];
+
+#pragma omp parallel for simd num_threads(THREAD_COUNT)
+            for (int j = k + 1; j < n; j++)
+            {
+                matrix[k][j] /= pivot;
+            }
+            matrix[k][k] = 1.0f;
+
+            for (int p = 1; p < size; p++)
+            {
+                MPI_Send(&matrix[k][0], n, MPI_FLOAT, p, 1, MPI_COMM_WORLD);
+            }
+        }
+        else
+        {
+            MPI_Recv(&matrix[k][0], n, MPI_FLOAT, 0, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        }
+
+        // OpenMP并行消元
+#pragma omp parallel for num_threads(THREAD_COUNT)
+        for (int i = k + 1 + rank; i < n; i += size)
+        {
+            float factor = matrix[i][k];
+#pragma omp simd
+            for (int j = k + 1; j < n; j++)
+            {
+                matrix[i][j] -= factor * matrix[k][j];
+            }
+            matrix[i][k] = 0.0f;
+        }
+
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
+}
+
+// ==================== 4. MPI + SIMD + OpenMP (全优化) ====================
+void gauss_mpi_simd_omp(vector<vector<float>>& matrix)
+{
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    int n = matrix.size();
+
+    // 使用非阻塞通信优化
+    MPI_Request request;
+
+    // 广播矩阵
+    if (rank == 0)
+    {
+        for (int p = 1; p < size; p++)
+        {
+            MPI_Isend(&matrix[0][0], n * n, MPI_FLOAT, p, 0, MPI_COMM_WORLD, &request);
+            MPI_Wait(&request, MPI_STATUS_IGNORE);
+        }
+    }
+    else
+    {
+        MPI_Irecv(&matrix[0][0], n * n, MPI_FLOAT, 0, 0, MPI_COMM_WORLD, &request);
+        MPI_Wait(&request, MPI_STATUS_IGNORE);
+    }
+
+    for (int k = 0; k < n; k++)
+    {
+        if (rank == 0)
+        {
+            float pivot = matrix[k][k];
+
+            // OpenMP + SIMD 混合归一化
+#pragma omp parallel for simd num_threads(THREAD_COUNT)
+            for (int j = k + 1; j < n; j++)
+            {
+                matrix[k][j] /= pivot;
+            }
+            matrix[k][k] = 1.0f;
+
+            // 非阻塞广播
+            for (int p = 1; p < size; p++)
+            {
+                MPI_Isend(&matrix[k][0], n, MPI_FLOAT, p, 1, MPI_COMM_WORLD, &request);
+                MPI_Wait(&request, MPI_STATUS_IGNORE);
+            }
+        }
+        else
+        {
+            MPI_Irecv(&matrix[k][0], n, MPI_FLOAT, 0, 1, MPI_COMM_WORLD, &request);
+            MPI_Wait(&request, MPI_STATUS_IGNORE);
+        }
+
+        // 混合并行消元：MPI进程级 + OpenMP线程级 + SIMD向量化
+#pragma omp parallel for num_threads(THREAD_COUNT) schedule(dynamic)
+        for (int i = k + 1 + rank; i < n; i += size)
+        {
+            float factor = matrix[i][k];
+            __m256 vfactor = _mm256_set1_ps(factor);
+
+            int j = k + 1;
+            // AVX2向量化
+            for (; j + 8 <= n; j += 8)
+            {
+                __m256 vrow_i = _mm256_loadu_ps(&matrix[i][j]);
+                __m256 vrow_k = _mm256_loadu_ps(&matrix[k][j]);
+                __m256 vproduct = _mm256_mul_ps(vrow_k, vfactor);
+                vrow_i = _mm256_sub_ps(vrow_i, vproduct);
+                _mm256_storeu_ps(&matrix[i][j], vrow_i);
+            }
+            // 剩余元素标量处理
+            for (; j < n; j++)
+            {
+                matrix[i][j] -= factor * matrix[k][j];
+            }
+            matrix[i][k] = 0.0f;
+        }
+
+        // 异步同步
+        MPI_Ibarrier(MPI_COMM_WORLD, &request);
+        MPI_Wait(&request, MPI_STATUS_IGNORE);
+    }
+}
+
+// ==================== 性能测试主函数 ====================
+int main(int argc, char* argv[])
+{
+    // 解析命令行参数
+    if (argc > 1) THREAD_COUNT = atoi(argv[1]);
+
+    // 初始化MPI
+    MPI_Init(&argc, &argv);
+
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // 初始化矩阵
+    vector<vector<float>> matrix(MATRIX_SIZE, vector<float>(MATRIX_SIZE));
+
+    if (rank == 0)
+    {
+        cout << "\n========================================" << endl;
+        cout << "x86 Platform Gaussian Elimination Test" << endl;
+        cout << "========================================" << endl;
+        cout << "Matrix Size: " << MATRIX_SIZE << " x " << MATRIX_SIZE << endl;
+        cout << "MPI Processes: " << size << endl;
+        cout << "OpenMP Threads per Process: " << THREAD_COUNT << endl;
+        cout << "Iterations: " << ITERATIONS << endl;
+        cout << "SIMD: AVX2 (256-bit)" << endl;
+        cout << "========================================\n" << endl;
+    }
+
+    auto start = high_resolution_clock::now();
+
+    // 测试1: 纯MPI
+    for (int iter = 0; iter < ITERATIONS; iter++)
+    {
+        reset_matrix(matrix);
+
+        auto t1 = high_resolution_clock::now();
+        gauss_mpi_only(matrix);
+        auto t2 = high_resolution_clock::now();
+
+        if (rank == 0)
+        {
+            double elapsed = duration_cast<milliseconds>(t2 - t1).count();
+            duration_mpi += elapsed;
+        }
+    }
+
+    // 测试2: MPI + SIMD
+    for (int iter = 0; iter < ITERATIONS; iter++)
+    {
+        reset_matrix(matrix);
+
+        auto t1 = high_resolution_clock::now();
+        gauss_mpi_simd(matrix);
+        auto t2 = high_resolution_clock::now();
+
+        if (rank == 0)
+        {
+            double elapsed = duration_cast<milliseconds>(t2 - t1).count();
+            duration_mpi_simd += elapsed;
+        }
+    }
+
+    // 测试3: MPI + OpenMP
+    for (int iter = 0; iter < ITERATIONS; iter++)
+    {
+        reset_matrix(matrix);
+
+        auto t1 = high_resolution_clock::now();
+        gauss_mpi_omp(matrix);
+        auto t2 = high_resolution_clock::now();
+
+        if (rank == 0)
+        {
+            double elapsed = duration_cast<milliseconds>(t2 - t1).count();
+            duration_mpi_omp += elapsed;
+        }
+    }
+
+    // 测试4: MPI + SIMD + OpenMP
+    for (int iter = 0; iter < ITERATIONS; iter++)
+    {
+        reset_matrix(matrix);
+
+        auto t1 = high_resolution_clock::now();
+        gauss_mpi_simd_omp(matrix);
+        auto t2 = high_resolution_clock::now();
+
+        if (rank == 0)
+        {
+            double elapsed = duration_cast<milliseconds>(t2 - t1).count();
+            duration_mpi_simd_omp += elapsed;
+        }
+    }
+
+    auto end = high_resolution_clock::now();
+
+    // 输出结果
+    if (rank == 0)
+    {
+        cout << "========== Performance Results (Average over " << ITERATIONS << " iterations) ==========" << endl;
+        cout << left << setw(30) << "Implementation"
+            << setw(20) << "Time (ms)"
+            << setw(20) << "Speedup" << endl;
+        cout << "--------------------------------------------------------------------------------" << endl;
+
+        double mpi_time = duration_mpi / ITERATIONS;
+        cout << left << setw(30) << "MPI Only"
+            << setw(20) << fixed << setprecision(2) << mpi_time
+            << setw(20) << "1.00x" << endl;
+
+        double mpi_simd_time = duration_mpi_simd / ITERATIONS;
+        cout << left << setw(30) << "MPI + SIMD (AVX2)"
+            << setw(20) << fixed << setprecision(2) << mpi_simd_time
+            << setw(20) << (mpi_time / mpi_simd_time) << "x" << endl;
+
+        double mpi_omp_time = duration_mpi_omp / ITERATIONS;
+        cout << left << setw(30) << "MPI + OpenMP"
+            << setw(20) << fixed << setprecision(2) << mpi_omp_time
+            << setw(20) << (mpi_time / mpi_omp_time) << "x" << endl;
+
+        double mpi_simd_omp_time = duration_mpi_simd_omp / ITERATIONS;
+        cout << left << setw(30) << "MPI + SIMD + OpenMP"
+            << setw(20) << fixed << setprecision(2) << mpi_simd_omp_time
+            << setw(20) << (mpi_time / mpi_simd_omp_time) << "x" << endl;
+
+        cout << "--------------------------------------------------------------------------------" << endl;
+        cout << "\n========== Analysis ==========" << endl;
+        cout << "SIMD Speedup: " << (mpi_time / mpi_simd_time) << "x" << endl;
+        cout << "OpenMP Speedup: " << (mpi_time / mpi_omp_time) << "x" << endl;
+        cout << "Combined Speedup: " << (mpi_time / mpi_simd_omp_time) << "x" << endl;
+        cout << "Total Execution Time: " << duration_cast<seconds>(end - start).count() << " seconds" << endl;
+    }
+
+    MPI_Finalize();
+    return 0;
+}
